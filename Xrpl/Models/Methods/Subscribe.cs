@@ -144,6 +144,18 @@ namespace Xrpl.Models.Methods
         public List<Book> Books { get; set; }
 
         /// <summary>
+        /// (Optional) MPT issuance IDs (hex) to monitor: the server sends the same
+        /// <c>transaction</c> message as the transactions stream for each validated transaction
+        /// whose metadata affects one of them (rippled 3.5.0 on).
+        /// </summary>
+        /// <remarks>
+        /// An empty list or an invalid ID returns <c>invalidParams</c>, so leave it null rather
+        /// than empty. The issuances count toward the server's per-connection subscription limit.
+        /// </remarks>
+        [JsonPropertyName("mpt_issuances")]
+        public List<string> MptIssuances { get; set; }
+
+        /// <summary>
         /// (Optional for Websocket; Required otherwise) URL where the server sends a JSON-RPC callbacks for each event.
         /// Admin-only.
         /// </summary>

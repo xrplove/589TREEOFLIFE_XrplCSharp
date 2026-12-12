@@ -54,6 +54,26 @@ namespace Xrpl.Models.Methods
 
         [JsonPropertyName("validated")]
         public bool Validated { get; set; }
+
+        /// <summary>
+        /// The limit the server applied to this page, present when the response is paginated
+        /// (rippled 3.5.0 on).
+        /// </summary>
+        [JsonPropertyName("limit")]
+        public int? Limit { get; set; }
+
+        /// <summary>
+        /// Server-defined value indicating more problems may remain. Pass it back unchanged in
+        /// <see cref="NoRippleCheckRequest.Marker"/>; a response without one has no problems left.
+        /// </summary>
+        /// <remarks>
+        /// rippled 3.5.0 stops a page at <c>limit</c> problems or after 10,000 owner directory
+        /// entries, whichever comes first. The account-level Default Ripple problem is reported on
+        /// the first page only, and with <c>transactions</c> each page numbers its suggested
+        /// transactions from the account's current <c>Sequence</c>.
+        /// </remarks>
+        [JsonPropertyName("marker")]
+        public object Marker { get; set; }
     }
     /// <summary>
     /// The `noripple_check` command provides a quick way to check the status of th  default ripple field for an account and the No Ripple flag of its trust  lines, compared with the recommended settings.<br/>
@@ -107,5 +127,13 @@ namespace Xrpl.Models.Methods
         /// </summary>
         [JsonPropertyName("limit")]
         public uint? Limit { get; set; }
+
+        /// <summary>
+        /// The <see cref="NoRippleCheck.Marker"/> of the previous page, passed back unchanged
+        /// (rippled 3.5.0 on). A marker that is not a string or does not parse returns
+        /// <c>invalidParams</c>.
+        /// </summary>
+        [JsonPropertyName("marker")]
+        public object Marker { get; set; }
     }
 }

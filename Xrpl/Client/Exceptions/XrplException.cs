@@ -32,6 +32,32 @@ namespace Xrpl.Client.Exceptions
     }
 
     /// <summary>
+    /// A request whose serialized form is larger than <see cref="Connection.ConnectionOptions.MaxRequestBytes"/>.
+    /// It was refused before it was sent; the connection is untouched.
+    /// </summary>
+    /// <remarks>
+    /// xrpld 3.5.0 closes a WebSocket that receives a message over 1,000,000 bytes with code 1009
+    /// and no reply, which drops every other request in flight on that connection. Refusing such
+    /// a request here keeps the connection and says why.
+    /// </remarks>
+    public class RequestTooLargeException : XrplException
+    {
+        /// <summary>The size of the serialized request, in UTF-8 bytes.</summary>
+        public int RequestBytes { get; }
+
+        /// <summary>The limit the request exceeded, in bytes.</summary>
+        public int MaxRequestBytes { get; }
+
+        /// <summary>Creates the exception for a request of <paramref name="requestBytes"/> bytes.</summary>
+        public RequestTooLargeException(int requestBytes, int maxRequestBytes)
+            : base($"The request is {requestBytes} bytes, over the {maxRequestBytes}-byte limit (ConnectionOptions.MaxRequestBytes); xrpld closes the connection on a WebSocket message that large.")
+        {
+            RequestBytes = requestBytes;
+            MaxRequestBytes = maxRequestBytes;
+        }
+    }
+
+    /// <summary>
     /// Exception thrown when rippled responds with an Exception.
     /// </summary>
     public class RippledException : XrplException

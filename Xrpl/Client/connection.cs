@@ -284,6 +284,18 @@ public class Connection
         public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(40);
 
         /// <summary>
+        /// The largest request, in UTF-8 bytes of its JSON, the client sends. A larger one fails
+        /// with <see cref="Exceptions.RequestTooLargeException"/> before it leaves. 0 or less sends
+        /// every request. Default: 1,000,000, the limit of xrpld 3.5.0.
+        /// </summary>
+        /// <remarks>
+        /// xrpld 3.5.0 closes the WebSocket with code 1009, without a reply, on a message over
+        /// 1,000,000 bytes, which drops every other request in flight on the connection. Raise the
+        /// limit only for a server that accepts more.
+        /// </remarks>
+        public int MaxRequestBytes { get; set; } = 1_000_000;
+
+        /// <summary>
         /// Timeout for a single WebSocket connection attempt.
         /// If the connection cannot be established within this time, it will fail and trigger reconnection logic.
         /// Should be shorter than ConnectionAcquisitionTimeout to allow multiple retry attempts.
@@ -3238,9 +3250,16 @@ public class Connection
     /// </remarks>
     /// <returns>The send, which faults if the message could not be written.</returns>
     /// <exception cref="DisconnectedException">There is no open connection to send into.</exception>
+    /// <exception cref="RequestTooLargeException">The message is over <see cref="ConnectionOptions.MaxRequestBytes"/>.</exception>
     private Task SendRequestAsync(string message)
     {
         byte[] payload = Encoding.UTF8.GetBytes(message);
+
+        int maxRequestBytes = config.MaxRequestBytes;
+        if (maxRequestBytes > 0 && payload.Length > maxRequestBytes)
+        {
+            throw new RequestTooLargeException(payload.Length, maxRequestBytes);
+        }
 
         lock (_transitionLock)
         {

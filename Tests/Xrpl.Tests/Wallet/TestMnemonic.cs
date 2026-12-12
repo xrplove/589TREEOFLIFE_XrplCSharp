@@ -81,6 +81,21 @@ public class TestUMnemonic
         Assert.AreEqual(expectedSeed, wallet.Seed);
     }
 
+    /// <summary>
+    /// rippled before 3.5.0 searched the 1-3 letter words over [0, 570), which left out the last
+    /// one, YOU, so a mnemonic holding it did not decode. The vector is rippled's own
+    /// (src/tests/libxrpl/protocol/Seed.cpp, 6704bab97); the dictionary here is searched whole.
+    /// </summary>
+    [TestMethod]
+    public void TestRFC1751MnemonicContainingYouRestoresTheSeed()
+    {
+        const string seedHex = "7E62AA0A1DF9FD789C6539382B0537E6";
+        const string mnemonic = "SWAT MASK ALGA DAWN HEFT REID DUTY TRIO YOU FUR KERR TAD";
+
+        Assert.AreEqual(mnemonic, RFC1751.KeyToRFC1751Mnemonic(seedHex));
+        Assert.AreEqual(seedHex, Convert.ToHexString(RFC1751.RFC1751MnemonicToKey(mnemonic)));
+    }
+
     [TestMethod]
     public void TestGenerateMnemonic_Default12Words()
     {

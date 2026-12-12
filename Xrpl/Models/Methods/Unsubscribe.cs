@@ -48,5 +48,15 @@ namespace Xrpl.Models.Methods
         /// </summary>
         [JsonPropertyName("books")]
         public List<Book>? Books { get; set; }
+
+        /// <summary>
+        /// (Optional) MPT issuance IDs (hex) to stop monitoring (rippled 3.5.0 on).
+        /// </summary>
+        /// <remarks>
+        /// An empty list or an invalid ID returns <c>invalidParams</c>, so leave it null rather
+        /// than empty.
+        /// </remarks>
+        [JsonPropertyName("mpt_issuances")]
+        public List<string>? MptIssuances { get; set; }
     }
 }

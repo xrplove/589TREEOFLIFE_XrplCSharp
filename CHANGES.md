@@ -1,5 +1,17 @@
 # Changes
 
+## 11.31.0.0 12/12/2026
+
+xrpld 3.5.0 API changes the models lacked:
+
+* `account_currencies` is paginated on xrpld 3.5.0: `AccountCurrenciesRequest.Limit` and `Marker`, `AccountCurrencies.Limit` and `Marker`. The limit counts owner directory entries, not currencies (10 to 10,000, default 10,000), so a page can hold none and a currency can repeat; follow `Marker` until a response has none and merge the pages
+* `noripple_check` is paginated on xrpld 3.5.0: `NoRippleCheckRequest.Marker`, `NoRippleCheck.Limit` and `Marker`. A page stops at `limit` problems or after 10,000 owner directory entries
+* `SubscribeRequest.MptIssuances` and `UnsubscribeRequest.MptIssuances`: MPT issuance IDs whose validated transactions the server streams as `transaction` messages (xrpld 3.5.0, rippled #5671)
+* `ConnectionOptions.MaxRequestBytes`, set through `XrplClient.ClientOptions` (default 1,000,000; 0 or less turns it off): a request whose JSON is larger fails with the new `RequestTooLargeException` (`RequestBytes`, `MaxRequestBytes`) before it is sent. xrpld 3.5.0 closes the WebSocket with code 1009 and no reply on such a message, which dropped every request in flight on the connection
+* `LoanOrigination.Compute`: under `fixCleanup3_5_0`, a `LoanSet` with `tfLoanOverpayment` whose `OverpaymentInterestRate` plus `OverpaymentFee` is 100% or more is `temINVALID` (rippled cea79d017)
+* Tests: `TestUXrpld350Api`, `TestUFixCleanup3_5_0.LoanSet_OverpaymentRatesTakingTheWholeOverpayment`, `TestUMnemonic.TestRFC1751MnemonicContainingYouRestoresTheSeed` (rippled 3.5.0's vector for the RFC-1751 `YOU` fix; this SDK decoded it already)
+* `Xrpl` is 11.31.0.0; the base packages are unchanged
+
 ## 11.30.1.0 11/12/2026
 
 * `Xrpl.BinaryCodec` decoding bounds how deep objects and arrays nest, as rippled's `STVar` and `STObject` do (`depth > 10` throws). `StObject.FromParser` and `StArray.FromParser` recursed without a bound, so a blob of object and array headers (`"EA"` x 4000, `"F9"` x 4000, `"F9EA"` x 2000) overflowed the stack, which no `catch` stops: one blob ended the process of a service decoding untrusted input. Past depth 10 the decode throws `BinaryCodecException`. The depth is counted on `BinaryParser` (`EnterNested` / `ExitNested`, internal), one level per field and one per array element

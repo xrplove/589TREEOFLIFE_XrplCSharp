@@ -58,6 +58,8 @@ namespace Xrpl.Sugar
     {
         private const uint DefaultPaymentTotal = 1;
         private const uint DefaultPaymentInterval = 60;
+        // percentageToTenthBips(100)
+        private const ulong TenthBipsInWhole = 100_000;
         private const uint DefaultGracePeriod = 60;
 
         /// <summary>
@@ -93,6 +95,16 @@ namespace Xrpl.Sugar
             options ??= new LedgerRules();
             NumberContext c = options.Context;
             bool integral = LoanPayments.IsIntegral(asset);
+
+            // Preflight (fixCleanup3_5_0): when the overpayment interest and fee together take the
+            // whole overpayment, no part of one can reduce principal, so LoanPay would skip every
+            // overpayment without saying so.
+            if (options.FixCleanup3_5_0
+                && loanSet.Flags is { } loanFlags && loanFlags.HasFlag(LoanSetFlags.tfLoanOverpayment)
+                && (ulong)(loanSet.OverpaymentInterestRate ?? 0) + (loanSet.OverpaymentFee ?? 0) >= TenthBipsInWhole)
+            {
+                return Refused("temINVALID", "With tfLoanOverpayment, OverpaymentInterestRate plus OverpaymentFee must be below 100%.");
+            }
 
             // Preclaim: every value field must be an amount the asset can hold. One out of the
             // asset's range makes STAmount throw, which the node turns into tefEXCEPTION until

@@ -198,6 +198,33 @@ public class TestUFixCleanup3_5_0
     }
 
     /// <summary>
+    /// <c>LoanSet::preflight</c> (rippled cea79d017): with <c>tfLoanOverpayment</c>, an overpayment
+    /// interest rate and fee that together take 100% or more leave nothing of an overpayment to
+    /// reduce principal, so the amendment refuses the loan with <c>temINVALID</c>. Without the
+    /// flag the rates are never used, and without the amendment the loan is created.
+    /// </summary>
+    [TestMethod]
+    public void LoanSet_OverpaymentRatesTakingTheWholeOverpayment()
+    {
+        LOVault vault = new LOVault { Asset = Xrp, AssetsTotal = 1_000_000_000, AssetsAvailable = 1_000_000_000 };
+        LOLoanBroker broker = new LOLoanBroker();
+        LoanSet Loan(uint interest, uint fee, bool overpayment) => new LoanSet
+        {
+            Account = Holder,
+            PrincipalRequested = 1000,
+            OverpaymentInterestRate = interest,
+            OverpaymentFee = fee,
+            Flags = overpayment ? LoanSetFlags.tfLoanOverpayment : null,
+        };
+
+        // 100% is 100,000 tenth basis points.
+        Assert.AreEqual("temINVALID", LoanOrigination.Compute(Loan(60_000, 40_000, true), vault, broker, options: Fixed).Refusal);
+        Assert.IsNull(LoanOrigination.Compute(Loan(60_000, 39_999, true), vault, broker, options: Fixed).Refusal);
+        Assert.IsNull(LoanOrigination.Compute(Loan(60_000, 40_000, false), vault, broker, options: Fixed).Refusal);
+        Assert.IsNull(LoanOrigination.Compute(Loan(60_000, 40_000, true), vault, broker, options: Legacy).Refusal);
+    }
+
+    /// <summary>
     /// <c>Quality::ceilOut</c> (rippled #8480): an XRP input past the ledger's range is clamped to
     /// the offer's input under the amendment, instead of aborting the step.
     /// </summary>
