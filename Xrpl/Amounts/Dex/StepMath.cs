@@ -31,13 +31,23 @@ namespace Xrpl.Amounts
 
         /// <summary>
         /// <c>checkedStepAddOpt</c>: <c>TAmount + TAmount</c>, or <see langword="null"/> when an XRP or
-        /// MPT sum leaves <c>int64</c>. An issued-currency sum goes through <c>Number</c>, which
-        /// throws on overflow instead.
+        /// MPT sum leaves <c>int64</c>. An issued-currency sum past the representable range is
+        /// <see langword="null"/> too under <c>fixCleanup3_5_0</c>; before it, the overflow throws
+        /// and the transaction fails with <c>tecINTERNAL</c>.
         /// </summary>
         internal static XrplAmount? CheckedAdd(XrplAmount a, XrplAmount b, LedgerRules rules)
         {
             if (!a.IsIntegral)
-                return XrplAmountMath.Add(a, b, rules);
+            {
+                try
+                {
+                    return XrplAmountMath.Add(a, b, rules);
+                }
+                catch (OverflowException) when (rules.FixCleanup3_5_0)
+                {
+                    return null;
+                }
+            }
 
             XrplAmount.RequireSameAsset(a, b);
             long x = Signed(a);
@@ -52,7 +62,8 @@ namespace Xrpl.Amounts
         /// The <c>sum</c> of a strand's <c>flow</c>: <c>std::accumulate</c> over a
         /// <c>flat_multiset</c>, the amounts added in ascending order, starting from the smallest.
         /// An issued-currency sum rounds at every step, so the order decides the low digits.
-        /// <see langword="null"/> when an XRP or MPT total overflows, which the flow treats as a dry path.
+        /// <see langword="null"/> when an XRP or MPT total overflows, or an issued-currency one under
+        /// <c>fixCleanup3_5_0</c>, which the flow treats as a dry path.
         /// </summary>
         internal static XrplAmount? TrySum(List<XrplAmount> amounts, IssuedCurrency asset, LedgerRules rules)
         {
@@ -74,8 +85,8 @@ namespace Xrpl.Amounts
         }
 
         /// <summary>
-        /// The <c>sum</c> of <c>BookStep</c>: <see cref="TrySum"/>, with an overflowing XRP or MPT
-        /// total failing the strand as <c>tecPATH_DRY</c> (<c>checkedStepAdd</c>).
+        /// The <c>sum</c> of <c>BookStep</c>: <see cref="TrySum"/>, with an overflowing total failing
+        /// the strand as <c>tecPATH_DRY</c> (<c>checkedStepAdd</c>).
         /// </summary>
         internal static XrplAmount Sum(List<XrplAmount> amounts, IssuedCurrency asset, LedgerRules rules) =>
             TrySum(amounts, asset, rules) ?? throw new FlowFailedException("tecPATH_DRY", "The step's total overflows.");

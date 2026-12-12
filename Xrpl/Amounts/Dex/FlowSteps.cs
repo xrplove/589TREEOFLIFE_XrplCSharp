@@ -416,6 +416,18 @@ namespace Xrpl.Amounts
             if (!context.SeenDirectAssets[0].Add(sourceIssue) || !context.SeenDirectAssets[1].Add(destinationIssue))
                 return "temBAD_PATH_LOOP";
 
+            // fixCleanup3_5_0: as in the offer stream, a holder not authorized for both pool assets
+            // may neither receive an LP token from its AMM nor give it back through the AMM.
+            if (view.Rules.FixCleanup3_5_0)
+            {
+                bool fromAmm = view.World.PoolAccounts.Contains(_source);
+                string holder = fromAmm ? _destination : _source;
+                string lpTokenIssuer = fromAmm ? _source : _destination;
+                IssuedCurrency lpToken = new IssuedCurrency { Currency = _currency, Issuer = lpTokenIssuer };
+                if (view.World.CheckLpTokenAuthorization(view, holder, lpToken) is { } unauthorized)
+                    return unauthorized;
+            }
+
             return _offerCrossing ? null : CheckPayment(context);
         }
 

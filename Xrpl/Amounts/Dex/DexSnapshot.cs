@@ -465,6 +465,13 @@ namespace Xrpl.Amounts
         public uint? SlotExpiration { get; init; }
 
         /// <summary>
+        /// The currency code of the pool's LP token, as <c>amm_info</c> reports its
+        /// <c>lp_token</c>. Null takes any issued currency of <see cref="Account"/> for the LP token.
+        /// Under <c>fixCleanup3_5_0</c> an account must be authorized for both pool assets to hold it.
+        /// </summary>
+        public string LpTokenCurrency { get; init; }
+
+        /// <summary>
         /// <c>getTradingFee</c>: the discounted fee while the slot has not expired, for its holder
         /// and the accounts it authorized; the trading fee otherwise.
         /// </summary>

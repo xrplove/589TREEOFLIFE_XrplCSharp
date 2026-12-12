@@ -65,7 +65,10 @@ namespace Xrpl.Amounts
         internal static StrandResult Run(DexView baseView, List<FlowStep> strand, XrplAmount? maxIn, XrplAmount @out)
         {
             OfferRemovals offersToRemove = new OfferRemovals();
-            StrandResult Failed() => new StrandResult { OffersToRemove = offersToRemove, OffersUsed = OffersUsed(strand) };
+
+            // A failed strand still reports its inactive steps, so a strand that hit a step's offer
+            // limit without filling is not run again.
+            StrandResult Failed() => new StrandResult { OffersToRemove = offersToRemove, OffersUsed = OffersUsed(strand), Inactive = IsInactive(strand) };
 
             // isDirectXrpToXrp: the engine does not move XRP straight from one account to another.
             if (strand.Count == 2 && @out.Kind == AmountKind.Xrp && strand[0] is XrpEndpointStep)
@@ -122,10 +125,6 @@ namespace Xrpl.Amounts
                     stepIn = r.Out;
                 }
 
-                bool inactive = false;
-                foreach (FlowStep step in strand)
-                    inactive |= step.Inactive;
-
                 return new StrandResult
                 {
                     Success = true,
@@ -134,13 +133,24 @@ namespace Xrpl.Amounts
                     Sandbox = sb,
                     OffersToRemove = offersToRemove,
                     OffersUsed = OffersUsed(strand),
-                    Inactive = inactive,
+                    Inactive = IsInactive(strand),
                 };
             }
             catch (FlowFailedException)
             {
                 return Failed();
             }
+        }
+
+        private static bool IsInactive(List<FlowStep> strand)
+        {
+            foreach (FlowStep step in strand)
+            {
+                if (step.Inactive)
+                    return true;
+            }
+
+            return false;
         }
 
         private static int OffersUsed(List<FlowStep> strand)
@@ -242,6 +252,7 @@ namespace Xrpl.Amounts
             AmmFlowContext ammContext)
         {
             LedgerRules rules = baseView.Rules;
+            bool fix350 = rules.FixCleanup3_5_0;
             int currentTry = 0;
             int offersConsidered = 0;
 
@@ -287,6 +298,13 @@ namespace Xrpl.Amounts
                 StrandResult best = null;
                 int bestStrand = -1;
 
+                // A strand ranked by unusable offers at a book tip fills nothing (see
+                // BookCrossingStep.ForEachOffer): the pass ends without a fill, those offers are
+                // removed, and the next pass ranks the strands again. A pass that starts over the
+                // offer budget may still fill but ranks nothing again, so at most one runs over it.
+                bool budgetLeft = offersConsidered < MaxOffersToConsider;
+                bool retried = false;
+
                 for (int index = 0; index < current.Count; index++)
                 {
                     List<FlowStep> strand = current[index];
@@ -308,6 +326,18 @@ namespace Xrpl.Amounts
                     offersConsidered += f.OffersUsed;
                     if (!f.Success || f.Out.IsZero)
                     {
+                        // With more than one strand, one that removed offers but filled nothing may
+                        // have been ranked by a tip it could not fill: rank again before taking it as
+                        // dry. Every such pass removes an offer, so this ends.
+                        if (fix350 && ammContext.MultiPath && budgetLeft && !f.Inactive && f.OffersToRemove.Count > 0)
+                        {
+                            Tried(strand, FlowPassOutcome.Reranked);
+                            for (int rest = index; rest < current.Count; rest++)
+                                next.Add(current[rest]);
+                            retried = true;
+                            break;
+                        }
+
                         Tried(strand, FlowPassOutcome.Dry);
                         continue;
                     }
@@ -330,7 +360,13 @@ namespace Xrpl.Amounts
                     break;
                 }
 
-                bool shouldBreak = best == null || offersConsidered >= MaxOffersToConsider;
+                // A retried pass fills nothing, so neither the dry check nor the offer cap ends the
+                // payment on it; the next pass cannot retry once the budget is spent.
+                bool shouldBreak = !retried && (best == null || offersConsidered >= MaxOffersToConsider);
+
+                // The strands judged offers found unfunded against sb, which once a pass was taken
+                // no longer holds the balances the payment started with.
+                bool checkFunds = fix350 && savedOuts.Count > 0;
                 if (best != null)
                 {
                     savedIns.Add(best.In);
@@ -359,9 +395,13 @@ namespace Xrpl.Amounts
 
                 if (offersToRemove.Count > 0)
                 {
-                    offersToRemoveOnFail.Merge(offersToRemove);
                     foreach ((string index, OfferRemovalReason reason) in offersToRemove)
                     {
+                        // An offer whose owner's funds a taken pass changed may be unfunded only
+                        // because of that pass, which a failed payment rolls back: it is removed on
+                        // success only.
+                        if (!checkFunds || !IsRemovalCausedByPriorPasses(baseView, sb, index))
+                            offersToRemoveOnFail.Mark(index, reason);
                         if (!sb.Offer(index).Deleted)
                             sb.DeleteOffer(index, reason);
                     }
@@ -410,6 +450,37 @@ namespace Xrpl.Amounts
                 Sandbox = sb,
                 RemovableOffers = offersToRemoveOnFail,
             };
+        }
+
+        /// <summary>
+        /// <c>isRemovalCausedByPriorPasses</c>: whether an offer a strand marked for removal may be
+        /// removable only because of the passes already taken, which <paramref name="view"/> holds
+        /// and <paramref name="baseView"/> does not - its owner's funds for its <c>TakerGets</c>
+        /// differ between the two. An expired offer is removable whatever the funds, and one not in
+        /// <paramref name="baseView"/> reports false. An offer marked for a reason that does not
+        /// depend on funds reports true as well when the funds differ: a failed payment leaves it
+        /// for the next transaction that reaches it.
+        /// </summary>
+        internal static bool IsRemovalCausedByPriorPasses(DexView baseView, DexView view, string offerIndex)
+        {
+            if (!baseView.Rules.FixCleanup3_5_0 || !baseView.World.Offers.TryGetValue(offerIndex, out DexOffer entry))
+                return false;
+
+            OfferState state = baseView.Offer(offerIndex);
+            if (state.Deleted)
+                return false;
+            if (entry.Expiration is { } expiration && expiration <= baseView.ParentCloseTime)
+                return false;
+
+            XrplAmount takerGets = state.TakerGets.WithAsset(entry.TakerGets.Asset);
+            if (BookCrossingStep.OwnerFunds(baseView, entry.Account, takerGets) != BookCrossingStep.OwnerFunds(view, entry.Account, takerGets))
+                return true;
+
+            // Or the owner was authorized for an LP token's pool assets and is no longer.
+            bool LpTokenAuthorized(DexView v, IssuedCurrency asset) =>
+                XrplAmount.KindOf(asset) != AmountKind.Iou || v.World.CheckLpTokenAuthorization(v, entry.Account, asset) == null;
+            bool LostAuthorization(IssuedCurrency asset) => LpTokenAuthorized(baseView, asset) && !LpTokenAuthorized(view, asset);
+            return LostAuthorization(entry.TakerGets.Asset) || LostAuthorization(entry.TakerPays.Asset);
         }
 
         /// <summary>

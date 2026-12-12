@@ -252,6 +252,10 @@ namespace Xrpl.Amounts
             if (view.Rules.FixCleanup3_4_0 && issuer.DisallowIncomingTrustline && line == null)
                 return "tecNO_LINE";
 
+            // fixCleanup3_5_0: an LP token is acquired only by an account authorized for both pool assets.
+            if (view.Rules.FixCleanup3_5_0 && view.World.CheckLpTokenAuthorization(view, account, asset) is { } unauthorized)
+                return unauthorized;
+
             if (issuer.RequireAuth)
             {
                 if (line == null)
@@ -457,19 +461,38 @@ namespace Xrpl.Amounts
 
                 uint gatewayRate = OfferCrossing.QualityOne;
                 XrplAmount sendMax = takerAmount.In;
+
+                // The flow compares qualities with the transfer fee included, so the threshold is
+                // computed from the grossed-up input too.
+                XrplQuality? threshold = null;
                 if (takerAmount.In.Kind != AmountKind.Xrp && !string.Equals(account, DexAssets.Issuer(takerAmount.In.Asset), StringComparison.Ordinal))
                 {
                     gatewayRate = takerAmount.In.Kind == AmountKind.Mpt
                         ? psb.World.MptTransferRate(takerAmount.In.Asset)
                         : psb.World.TransferRate(takerAmount.In.Asset.Issuer);
                     if (gatewayRate != OfferCrossing.QualityOne)
-                        sendMax = XrplAmountMath.MulRound(takerAmount.In, StepMath.RateAmount(gatewayRate), takerAmount.In.Asset, roundUp: true, rules);
+                    {
+                        try
+                        {
+                            sendMax = XrplAmountMath.MulRound(takerAmount.In, StepMath.RateAmount(gatewayRate), takerAmount.In.Asset, roundUp: true, rules);
+                        }
+                        catch (OverflowException) when (takerAmount.In.Kind == AmountKind.Mpt ? rules.MPTokensV2 : rules.FixCleanup3_5_0)
+                        {
+                            // The grossed-up input is not representable; the taker cannot send more
+                            // than its balance anyway, and the threshold only needs the ratio.
+                            sendMax = inStartBalance;
+                            threshold = OverflowThreshold(takerAmount, gatewayRate, rules);
+                        }
+                    }
                 }
 
-                // The flow compares qualities with the transfer fee included, so the threshold does too.
-                XrplQuality threshold = XrplQuality.FromAmounts(sendMax, takerAmount.Out, rules);
-                if (flags.HasFlag(OfferCreateFlags.tfPassive))
-                    threshold = new XrplQuality(threshold.Value - 1);
+                XrplQuality limit = threshold ?? XrplQuality.FromAmounts(sendMax, takerAmount.Out, rules);
+
+                // A passive offer crosses only better offers. A zero threshold - the taker's price is
+                // not representable - admits none already; under fixCleanup3_5_0 it is not moved,
+                // as one step past it wraps around to the worst quality, which admits every offer.
+                if (flags.HasFlag(OfferCreateFlags.tfPassive) && !(rules.FixCleanup3_5_0 && limit.Value == 0))
+                    limit = new XrplQuality(unchecked(limit.Value - 1));
 
                 if (sendMax > inStartBalance)
                     sendMax = inStartBalance;
@@ -499,7 +522,7 @@ namespace Xrpl.Amounts
                     Destination = account,
                     Deliver = takerAmount.Out.Asset,
                     SendMax = takerAmount.In.Asset,
-                    LimitQuality = threshold,
+                    LimitQuality = limit,
                     OfferCrossing = true,
                     AmmContext = ammContext,
                     DomainId = domainId,
@@ -520,7 +543,7 @@ namespace Xrpl.Amounts
                         deliver,
                         partialPayment: !flags.HasFlag(OfferCreateFlags.tfFillOrKill),
                         sell ? CrossingMode.Sell : CrossingMode.Yes,
-                        threshold,
+                        limit,
                         sendMax,
                         ammContext);
                 }
@@ -545,6 +568,37 @@ namespace Xrpl.Amounts
             catch (Exception exception) when (exception is InvalidOperationException or OverflowException or DivideByZeroException)
             {
                 return ("tecINTERNAL", takerAmount, null);
+            }
+        }
+
+        /// <summary>
+        /// <c>flowCross</c>'s threshold when the input grossed up by the transfer fee is not
+        /// representable. An MPT computes the ratio from its mantissa as an issued currency, which
+        /// does not overflow. An issued currency at the edge of the range composes the taker's own
+        /// price with the fee, as <c>BookStep</c> does for offers; when that overflows too, or the
+        /// taker's price is not representable either, the threshold stays at the taker's own price,
+        /// which is stricter than the fee-adjusted one.
+        /// </summary>
+        private static XrplQuality? OverflowThreshold((XrplAmount In, XrplAmount Out) takerAmount, uint gatewayRate, LedgerRules rules)
+        {
+            if (takerAmount.In.Kind == AmountKind.Mpt)
+            {
+                XrplAmount mantissa = XrplAmount.Rate(takerAmount.In.StMantissa, 0);
+                XrplAmount thresholdIn = XrplAmountMath.MulRound(mantissa, StepMath.RateAmount(gatewayRate), null, roundUp: true, rules);
+                return XrplQuality.FromAmounts(thresholdIn, takerAmount.Out, rules);
+            }
+
+            XrplQuality own = XrplQuality.FromAmounts(takerAmount.In, takerAmount.Out, rules);
+            if (own.Value == 0)
+                return own;
+
+            try
+            {
+                return BookCrossingStep.Composed(FlowStep.QualityOfRates(gatewayRate, OfferCrossing.QualityOne, rules), own, rules);
+            }
+            catch (OverflowException)
+            {
+                return own;
             }
         }
 

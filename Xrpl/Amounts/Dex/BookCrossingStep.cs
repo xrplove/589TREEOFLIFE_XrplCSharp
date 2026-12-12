@@ -32,6 +32,7 @@ namespace Xrpl.Amounts
         private readonly bool _offerCrossing;
         private readonly XrplQuality _qualityThreshold;
         private readonly AmmBookLiquidity _amm;
+        private readonly AmmFlowContext _ammContext;
         private (XrplAmount In, XrplAmount Out)? _cache;
         private bool _inactive;
         private int _offersUsed;
@@ -50,6 +51,7 @@ namespace Xrpl.Amounts
             if (_offerCrossing)
                 _qualityThreshold = context.LimitQuality ?? throw new FlowFailedException("tefINTERNAL", "Offer requires quality.");
 
+            _ammContext = context.AmmContext;
             DexAmmPool pool = context.View.World.Pool(@in, @out);
             if (pool != null)
                 _amm = new AmmBookLiquidity(context.View, pool, @in, @out, context.AmmContext);
@@ -79,8 +81,8 @@ namespace Xrpl.Amounts
                 return (null, direction);
 
             return tip is AmmBookOffer amm
-                ? (AdjustQualityWithFees(view, amm.Quality, previous, isAmm: true), direction)
-                : (AdjustQualityWithFees(view, (XrplQuality)tip, previous, isAmm: false), direction);
+                ? (AdjustedTipQuality(view, amm.Quality, previous, isAmm: true), direction)
+                : (AdjustedTipQuality(view, (XrplQuality)tip, previous, isAmm: false), direction);
         }
 
         internal override (QualityFunction Function, DebtDirection Direction) GetQualityFunc(DexView view, DebtDirection previous)
@@ -95,10 +97,11 @@ namespace Xrpl.Amounts
             {
                 QualityFunction curve = amm.QualityFunction(view.Rules);
                 if (curve.IsConst)
-                    return (QualityFunction.ClobLike(AdjustQualityWithFees(view, curve.Quality.Value, previous, isAmm: false), c), direction);
+                    return (ClobLike(AdjustedTipQuality(view, curve.Quality.Value, previous, isAmm: false), c), direction);
 
                 XrplQuality one = new XrplQuality(QualityOneEncoded);
-                XrplQuality fees = AdjustQualityWithFees(view, one, previous, isAmm: true);
+                if (AdjustedTipQuality(view, one, previous, isAmm: true) is not { } fees)
+                    return (null, direction);
                 if (fees == one)
                     return (curve, direction);
 
@@ -107,7 +110,28 @@ namespace Xrpl.Amounts
                 return (combined, direction);
             }
 
-            return (QualityFunction.ClobLike(AdjustQualityWithFees(view, (XrplQuality)tip, previous, isAmm: false), c), direction);
+            return (ClobLike(AdjustedTipQuality(view, (XrplQuality)tip, previous, isAmm: false), c), direction);
+        }
+
+        private static QualityFunction ClobLike(XrplQuality? quality, NumberContext c) =>
+            quality is { } q ? QualityFunction.ClobLike(q, c) : null;
+
+        /// <summary>
+        /// <c>adjustedTipQuality</c>: the tip's quality with the transfer fees, or <see langword="null"/>
+        /// under <c>fixCleanup3_5_0</c> when that is not representable - an offer priced at the edge
+        /// of the range on a book whose input issuer charges a fee - so the strand is not ranked on
+        /// it. Before the amendment the overflow fails the transaction with <c>tecINTERNAL</c>.
+        /// </summary>
+        private XrplQuality? AdjustedTipQuality(DexView view, XrplQuality offerQuality, DebtDirection previous, bool isAmm)
+        {
+            try
+            {
+                return AdjustQualityWithFees(view, offerQuality, previous, isAmm);
+            }
+            catch (OverflowException) when (view.Rules.FixCleanup3_5_0)
+            {
+                return null;
+            }
         }
 
         /// <summary>
@@ -252,16 +276,35 @@ namespace Xrpl.Amounts
             uint rateIn = previous == Amounts.DebtDirection.Redeems ? Rate(sb, _in) : OfferCrossing.QualityOne;
             uint rateOut = _offerCrossing ? Rate(sb, _out) : OfferCrossing.QualityOne;
 
-            OfferStream offers = new OfferStream(sb, afView, Offers(sb.World), MaxOffersToConsume, _domain, IsPartial(sb.World));
+            OfferStream offers = new OfferStream(sb, afView, Offers(sb.World), MaxOffersToConsume, _domain, IsPartial(sb.World))
+            {
+                LpTokenIn = rules.FixCleanup3_5_0 ? sb.World.LpTokenPoolAssets(_in) : null,
+                LpTokenOut = rules.FixCleanup3_5_0 ? sb.World.LpTokenPoolAssets(_out) : null,
+            };
+
+            // With more than one strand the strands were ranked by the raw book tip, which the
+            // stream reads too. Under fixCleanup3_5_0, when the offers at that tip are unusable the
+            // step fills nothing in a worse directory: the flow removes them and ranks the strands
+            // again, so each pass fills at the quality its ranking saw. A single strand is not ranked.
+            bool strandsRanked = _ammContext?.MultiPath == true && rules.FixCleanup3_5_0;
             bool offerAttempted = false;
             XrplQuality? offerQuality = null;
+
+            // The quality of the first offer seen, which the strand was ranked by; offerQuality
+            // moves past it only after a removal.
+            XrplQuality? rankedQuality = null;
 
             bool ExecOffer(FlowOffer offer)
             {
                 if (offerQuality == null)
+                {
                     offerQuality = offer.Quality;
+                    rankedQuality ??= offerQuality;
+                }
                 else if (offerQuality.Value != offer.Quality)
+                {
                     return false;
+                }
 
                 // An offer of the taker's own at or better than its price is deleted, not crossed.
                 if (_offerCrossing && _defaultPath && offer.Quality >= _qualityThreshold &&
@@ -306,6 +349,9 @@ namespace Xrpl.Amounts
                     : rateOut;
                 (offerRateIn, offerRateOut) = offer.AdjustRates(offerRateIn, offerRateOut);
 
+                // Once the callback runs, an overflow may leave its totals changed, so the offer
+                // is no longer removed for it under fixCleanup3_5_0 and the overflow goes on.
+                bool callbackEntered = false;
                 try
                 {
                     (XrplAmount In, XrplAmount Out) offerAmount = (offer.In, offer.Out);
@@ -336,12 +382,22 @@ namespace Xrpl.Amounts
                             LimitStepIn(offer, ref offerAmount, ref stepAmount, ref ownerGives, offerRateIn, offerRateOut, available, rules);
                     }
 
+                    // A ranked strand fills only at the quality it was ranked by: this offer is usable
+                    // but behind removed ones in a worse directory, so it waits for the next pass. With
+                    // nothing removed a new pass would change nothing, so the fill goes ahead.
+                    if (strandsRanked && offerQuality.Value != rankedQuality.Value && offers.ToRemove.Count > 0)
+                        return false;
+
                     offerAttempted = true;
+                    callbackEntered = true;
                     return callback(offer, offerAmount, stepAmount, ownerGives, offerRateIn, offerRateOut);
                 }
-                catch (OverflowException) when (rules.MPTokensV2)
+                catch (OverflowException) when (rules.MPTokensV2 || (!callbackEntered && rules.FixCleanup3_5_0))
                 {
-                    // Only a crafted MPT offer overflows; it is removed rather than left to fail every crossing.
+                    // A crafted offer overflows with the transfer fees or the crossing limits: an
+                    // MPT one near the 63-bit limit, or an issued-currency one priced at the edge of
+                    // the range on a book whose input issuer charges a fee. It is removed rather
+                    // than left to fail every crossing with tecINTERNAL.
                     RemoveOffer(OfferRemovalReason.Overflow);
                     return true;
                 }
@@ -360,7 +416,17 @@ namespace Xrpl.Amounts
 
             if (offers.Step())
             {
-                if (TryAmm(offers.Tip.Quality))
+                // The stream removed the tip offers it stepped over and the first usable one is in a
+                // worse directory than the raw tip the strand was ranked by: only the pool fills, at
+                // the ranked quality, and the book waits for the next pass. An entry stepped over
+                // without removal would be at the tip again, so that case fills as before.
+                XrplQuality? rawTip = offers.RawTipQuality;
+                bool staleTip = strandsRanked && offers.ToRemove.Count > 0 && rawTip is { } raw && raw != offers.Tip.Quality;
+                if (staleTip)
+                {
+                    TryAmm(rawTip);
+                }
+                else if (TryAmm(offers.Tip.Quality))
                 {
                     do
                     {
@@ -372,7 +438,10 @@ namespace Xrpl.Amounts
             }
             else
             {
-                TryAmm(null);
+                // The pool may fill with no offer left; if the stream removed every offer it stepped
+                // over, the strand was ranked by the raw tip and the pool fills at that quality.
+                bool rankedTipRemoved = strandsRanked && offers.ToRemove.Count > 0;
+                TryAmm(rankedTipRemoved ? offers.RawTipQuality : null);
             }
 
             return (offers.ToRemove, offers.Count);
@@ -646,6 +715,21 @@ namespace Xrpl.Amounts
             return (StepMath.Typed(resultIn), StepMath.Typed(resultOut));
         }
 
+        /// <summary>
+        /// <c>offerOwnerFunds</c> (<c>accountFundsHelper</c>): what the owner of an offer giving
+        /// <paramref name="takerGets"/> has to deliver it. An issued currency's issuer has what the
+        /// offer gives; an MPT's issuer what it may still issue less what its own offers already gave.
+        /// </summary>
+        internal static XrplAmount OwnerFunds(DexView view, string owner, XrplAmount takerGets)
+        {
+            if (takerGets.Kind == AmountKind.Iou && string.Equals(owner, takerGets.Asset.Issuer, StringComparison.Ordinal))
+                return takerGets;
+            if (takerGets.Kind == AmountKind.Mpt && string.Equals(owner, DexAssets.MptIssuer(takerGets.Asset.MptIssuanceId), StringComparison.Ordinal))
+                return view.IssuerFundsToSelfIssue(takerGets.Asset);
+
+            return view.AccountHolds(owner, takerGets.Asset);
+        }
+
         /// <summary><c>BookStep::check</c>: a book that changes the asset, outputs it once, has issuers, and is reached through a line that ripples.</summary>
         internal string Check(StrandContext context)
         {
@@ -708,6 +792,22 @@ namespace Xrpl.Amounts
 
             internal ClobOffer Tip { get; private set; }
 
+            /// <summary>
+            /// The pool assets of the book's input when it is an AMM's LP token, read once under
+            /// <c>fixCleanup3_5_0</c> so each offer checks only its owner's authorization.
+            /// </summary>
+            internal (IssuedCurrency Asset, IssuedCurrency Asset2)? LpTokenIn { get; init; }
+
+            /// <summary>The pool assets of the book's output when it is an AMM's LP token.</summary>
+            internal (IssuedCurrency Asset, IssuedCurrency Asset2)? LpTokenOut { get; init; }
+
+            /// <summary>
+            /// <c>rawTipQuality</c>: the quality of the first directory entry stepped over, a usable
+            /// offer or not - the tip strand ranking reads. Null until the stream steps or when the
+            /// book is empty.
+            /// </summary>
+            internal XrplQuality? RawTipQuality { get; private set; }
+
             internal XrplAmount? OwnerFunds { get; private set; }
 
             internal OfferRemovals ToRemove { get; } = new OfferRemovals();
@@ -761,6 +861,7 @@ namespace Xrpl.Amounts
                     }
 
                     _tipEntry = entry;
+                    RawTipQuality ??= entry.Quality;
                     if (Count >= _limit)
                         return false;
                     Count++;
@@ -781,6 +882,15 @@ namespace Xrpl.Amounts
                     if (_view.IsDeepFrozen(offer.Owner, offer.AssetIn))
                     {
                         PermanentlyRemove(entry.Index, OfferRemovalReason.DeepFrozen);
+                        continue;
+                    }
+
+                    // An owner not authorized for an LP token's pool assets may neither receive nor
+                    // give the LP token, whether the offer predates the amendment or the owner lost
+                    // an authorization since. Read where the walk's own changes are not.
+                    if (!LpTokenAuthorized(LpTokenIn, offer.Owner) || !LpTokenAuthorized(LpTokenOut, offer.Owner))
+                    {
+                        PermanentlyRemove(entry.Index, OfferRemovalReason.Unauthorized);
                         continue;
                     }
 
@@ -829,6 +939,9 @@ namespace Xrpl.Amounts
                 }
             }
 
+            private bool LpTokenAuthorized((IssuedCurrency Asset, IssuedCurrency Asset2)? poolAssets, string owner) =>
+                poolAssets is not { } assets || _cancelView.World.CheckLpTokenAuthorization(_cancelView, owner, assets) == null;
+
             private DexOffer NextLive()
             {
                 while (_position < _book.Count)
@@ -842,19 +955,7 @@ namespace Xrpl.Amounts
                 return null;
             }
 
-            /// <summary>
-            /// <c>accountFundsHelper</c>: an issued currency's issuer has what the offer gives; an
-            /// MPT's issuer what it may still issue less what its own offers already gave.
-            /// </summary>
-            private static XrplAmount FundsOf(DexView view, ClobOffer offer)
-            {
-                if (offer.Out.Kind == AmountKind.Iou && string.Equals(offer.Owner, offer.AssetOut.Issuer, StringComparison.Ordinal))
-                    return offer.Out;
-                if (offer.Out.Kind == AmountKind.Mpt && string.Equals(offer.Owner, DexAssets.MptIssuer(offer.AssetOut.MptIssuanceId), StringComparison.Ordinal))
-                    return view.IssuerFundsToSelfIssue(offer.AssetOut);
-
-                return view.AccountHolds(offer.Owner, offer.AssetOut);
-            }
+            private static XrplAmount FundsOf(DexView view, ClobOffer offer) => OwnerFunds(view, offer.Owner, offer.Out.WithAsset(offer.AssetOut));
 
             /// <summary>
             /// <c>shouldRmSmallIncreasedQOffer</c>: an offer whose funded part is so small that

@@ -757,6 +757,52 @@ namespace Xrpl.Amounts
             return null;
         }
 
+        /// <summary>
+        /// <c>getLPTokenPoolAssets</c>: the two assets of the pool whose LP token
+        /// <paramref name="asset"/> is, or null when it is no pool's LP token the snapshot holds.
+        /// </summary>
+        internal (IssuedCurrency Asset, IssuedCurrency Asset2)? LpTokenPoolAssets(IssuedCurrency asset)
+        {
+            if (XrplAmount.KindOf(asset) != AmountKind.Iou || !PoolAccounts.Contains(asset.Issuer))
+                return null;
+
+            foreach (DexAmmPool pool in Pools)
+            {
+                if (!string.Equals(pool.Account, asset.Issuer, StringComparison.Ordinal))
+                    continue;
+
+                if (pool.LpTokenCurrency != null && !string.Equals(pool.LpTokenCurrency, asset.Currency, StringComparison.OrdinalIgnoreCase))
+                    return null;
+
+                return (pool.Balance.Asset, pool.Balance2.Asset);
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// <c>checkLPTokenAuthorization</c>: null when <paramref name="account"/> may hold the LP
+        /// token <paramref name="asset"/> - it passes <c>requireAuth</c> (weak, as in
+        /// <c>AMMDeposit</c>) for both pool assets - or when the asset is no pool's LP token. A
+        /// missing issued-currency issuer fails closed with <c>tecNO_ISSUER</c>.
+        /// </summary>
+        internal string CheckLpTokenAuthorization(DexView view, string account, IssuedCurrency asset) =>
+            LpTokenPoolAssets(asset) is { } poolAssets ? CheckLpTokenAuthorization(view, account, poolAssets) : null;
+
+        /// <summary><c>checkLPTokenAuthorization</c> against the pool assets themselves.</summary>
+        internal string CheckLpTokenAuthorization(DexView view, string account, (IssuedCurrency Asset, IssuedCurrency Asset2) poolAssets)
+        {
+            string Authorized(IssuedCurrency poolAsset)
+            {
+                if (XrplAmount.KindOf(poolAsset) == AmountKind.Iou && !AccountExists(poolAsset.Issuer))
+                    return "tecNO_ISSUER";
+
+                return view.RequireAuth(account, poolAsset, MptAuth.Weak);
+            }
+
+            return Authorized(poolAssets.Asset) ?? Authorized(poolAssets.Asset2);
+        }
+
         /// <summary>The issuer's transfer rate, <see cref="OfferCrossing.QualityOne"/> for none.</summary>
         internal uint TransferRate(string issuer)
         {

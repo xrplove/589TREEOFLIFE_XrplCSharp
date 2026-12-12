@@ -294,6 +294,7 @@ namespace Xrpl.Amounts
                     SlotAccount = pool.SlotAccount,
                     SlotAuthAccounts = pool.SlotAuthAccounts,
                     SlotExpiration = pool.SlotExpiration,
+                    LpTokenCurrency = pool.LpTokenCurrency,
                 };
             }
         }

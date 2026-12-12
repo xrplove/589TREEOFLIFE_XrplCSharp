@@ -118,6 +118,12 @@ namespace Xrpl.Amounts
 
         /// <summary>The strand's best possible quality was already worse than the limit quality, so it was not run.</summary>
         OutOfReach,
+
+        /// <summary>
+        /// The strand filled nothing because the offers at the tip it was ranked by were unusable;
+        /// they were removed and the strands ranked again in the next pass (<c>fixCleanup3_5_0</c>).
+        /// </summary>
+        Reranked,
     }
 
     /// <summary>One strand tried in one pass of the engine.</summary>

@@ -509,7 +509,7 @@ public class TestUSnapshotRoll
             "TickSize", "GlobalFreeze", "RequireAuth", "RequireDestinationTag", "DepositAuth", "DepositPreauthorized", "DepositPreauthorizedCredentials");
         AssertProperties(typeof(DexOffer), "Index", "Account", "TakerPays", "TakerGets", "Quality", "Expiration", "DomainId", "Hybrid");
         AssertProperties(typeof(DexAmmPool), "Account", "Balance", "Balance2", "AssetFrozen", "Asset2Frozen", "TradingFee", "DiscountedFee",
-            "SlotAccount", "SlotAuthAccounts", "SlotExpiration");
+            "SlotAccount", "SlotAuthAccounts", "SlotExpiration", "LpTokenCurrency");
         AssertProperties(typeof(DexMptIssuance), "MptIssuanceId", "Issuer", "OutstandingAmount", "MaximumAmount", "TransferFee", "CanTrade",
             "CanTransfer", "Locked", "RequireAuth", "DomainId");
         AssertProperties(typeof(DexMptHolding), "Account", "MptIssuanceId", "Amount", "Locked", "Authorized");
